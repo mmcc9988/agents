@@ -922,33 +922,82 @@ export function useAgentChat<
    * Flush the active stream's accumulated parts into React state.
    * Extracted as a helper so it can be called both during live streaming
    * (per-chunk) and after replay completes (once, at done).
+   *
+   * During live streaming, chunks arrive via rapid WebSocket messages —
+   * often faster than a single animation frame. Each chunk would call
+   * setMessages synchronously, and React can hit its maximum update depth
+   * (error #185) when too many state updates cascade within one commit.
+   *
+   * To prevent this, live-streaming flushes are batched via
+   * requestAnimationFrame: we schedule a single rAF and accumulate the
+   * latest activeMsg snapshot. When the frame fires, we flush once —
+   * collapsing N per-chunk setMessages calls into 1 per frame.
+   *
+   * Callers that need a *synchronous* flush (e.g. stream completion,
+   * replay-done, or non-streaming message types) can pass
+   * `{ immediate: true }` to bypass the rAF batching.
    */
+  const flushRafRef = useRef<number | null>(null);
+  const pendingFlushRef = useRef<{
+    id: string;
+    messageId: string;
+    parts: ChatMessage["parts"];
+    metadata?: Record<string, unknown>;
+  } | null>(null);
+
   const flushActiveStreamToMessages = useCallback(
-    (activeMsg: {
-      id: string;
-      messageId: string;
-      parts: ChatMessage["parts"];
-      metadata?: Record<string, unknown>;
-    }) => {
-      setMessages((prevMessages: ChatMessage[]) => {
-        const existingIdx = prevMessages.findIndex(
-          (m) => m.id === activeMsg.messageId
-        );
+    (
+      activeMsg: {
+        id: string;
+        messageId: string;
+        parts: ChatMessage["parts"];
+        metadata?: Record<string, unknown>;
+      },
+      options?: { immediate?: boolean }
+    ) => {
+      const doFlush = (msg: typeof activeMsg) => {
+        setMessages((prevMessages: ChatMessage[]) => {
+          const existingIdx = prevMessages.findIndex(
+            (m) => m.id === msg.messageId
+          );
 
-        const partialMessage = {
-          id: activeMsg.messageId,
-          role: "assistant" as const,
-          parts: [...activeMsg.parts],
-          ...(activeMsg.metadata != null && { metadata: activeMsg.metadata })
-        } as unknown as ChatMessage;
+          const partialMessage = {
+            id: msg.messageId,
+            role: "assistant" as const,
+            parts: [...msg.parts],
+            ...(msg.metadata != null && { metadata: msg.metadata })
+          } as unknown as ChatMessage;
 
-        if (existingIdx >= 0) {
-          const updated = [...prevMessages];
-          updated[existingIdx] = partialMessage;
-          return updated;
+          if (existingIdx >= 0) {
+            const updated = [...prevMessages];
+            updated[existingIdx] = partialMessage;
+            return updated;
+          }
+          return [...prevMessages, partialMessage];
+        });
+      };
+
+      if (options?.immediate) {
+        // Cancel any pending rAF — we're flushing now
+        if (flushRafRef.current !== null) {
+          cancelAnimationFrame(flushRafRef.current);
+          flushRafRef.current = null;
+          pendingFlushRef.current = null;
         }
-        return [...prevMessages, partialMessage];
-      });
+        doFlush(activeMsg);
+        return;
+      }
+
+      // Batch: save the latest snapshot and schedule a single rAF
+      pendingFlushRef.current = activeMsg;
+      if (flushRafRef.current === null) {
+        flushRafRef.current = requestAnimationFrame(() => {
+          flushRafRef.current = null;
+          const pending = pendingFlushRef.current;
+          pendingFlushRef.current = null;
+          if (pending) doFlush(pending);
+        });
+      }
     },
     [setMessages]
   );
@@ -1163,8 +1212,14 @@ export function useAgentChat<
           if (data.done || data.error) {
             // For replayed streams, this is the single render point —
             // all parts have been accumulated, now render them at once.
+            // Use immediate flush to ensure the final state is rendered
+            // synchronously — no stale pending rAF should survive.
             if (isReplay && activeMsg) {
-              flushActiveStreamToMessages(activeMsg);
+              flushActiveStreamToMessages(activeMsg, { immediate: true });
+            } else if (activeMsg) {
+              // Stream completed or errored during live streaming:
+              // flush immediately so the final message state is visible.
+              flushActiveStreamToMessages(activeMsg, { immediate: true });
             }
             activeStreamRef.current = null;
           }
@@ -1189,6 +1244,12 @@ export function useAgentChat<
 
     return () => {
       agent.removeEventListener("message", onAgentMessage);
+      // Cancel any pending rAF flush to prevent stale state updates
+      if (flushRafRef.current !== null) {
+        cancelAnimationFrame(flushRafRef.current);
+        flushRafRef.current = null;
+        pendingFlushRef.current = null;
+      }
       // Clear active stream state on cleanup to prevent memory leak
       activeStreamRef.current = null;
     };
